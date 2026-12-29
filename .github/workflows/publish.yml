@@ -1,0 +1,129 @@
+name: Publish
+
+# Builds the documentation from the app's public repository and publishes it here,
+# with this repository's own token: no key to or from another repository is needed.
+on:
+  schedule:
+    - cron: '23 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+env:
+  APP: https://github.com/ghostlane-project/ghostlane.git
+  SITE: https://ghostlane-project.github.io
+  # Public by design: a search engine takes a list of pages from whoever can name the key the site serves (IndexNow).
+  INDEXNOW_KEY: 435fbd57a78f5286ea7d5c3a9b05837f
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      state: ${{ steps.look.outputs.state }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      # What the site is made of: the app's main branch and its releases.
+      - name: See whether anything is new
+        id: look
+        env:
+          BY_HAND: ${{ github.event_name == 'workflow_dispatch' }}
+        run: |
+          set -euo pipefail
+          git ls-remote "$APP" refs/heads/main 'refs/tags/v1.0.*' > "$RUNNER_TEMP/refs"
+          main="$(awk '$2 == "refs/heads/main" { print $1 }' "$RUNNER_TEMP/refs")"
+          newest="$(sed -n 's#.*refs/tags/\(v1\.0\.[0-9]*\)$#\1#p' "$RUNNER_TEMP/refs" | sort -V | tail -n 1)"
+          [ -n "$main" ] && [ -n "$newest" ]
+          state="main $main, newest release $newest"
+          if [ "$BY_HAND" != true ] && [ "$(cat published.txt)" = "$state" ]; then
+            echo "Published already: $state"
+            exit 0
+          fi
+          echo "main=$main" >> "$GITHUB_OUTPUT"
+          echo "state=$state" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: steps.look.outputs.state
+        with:
+          repository: ghostlane-project/ghostlane
+          ref: main
+          path: app
+          # Every version comes from its tag.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        if: steps.look.outputs.state
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Build the site
+        if: steps.look.outputs.state
+        working-directory: app/site
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm test
+          npm run collect
+          npm run build
+          printf '%s' "$INDEXNOW_KEY" > "build/$INDEXNOW_KEY.txt"
+
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        if: steps.look.outputs.state
+        with:
+          path: app/site/build
+
+  publish:
+    name: Publish
+    needs: build
+    if: needs.build.outputs.state
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.pages.outputs.page_url }}
+    steps:
+      - uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+        id: pages
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Note what was published
+        env:
+          STATE: ${{ needs.build.outputs.state }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$STATE" > published.txt
+          git diff --quiet && exit 0
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -q -m "Published: $STATE" published.txt
+          git push -q origin HEAD:main
+
+      # Yandex, Bing and the others that share IndexNow; Google reads robots.txt and the site map by itself.
+      - name: Tell the search engines which pages there are
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          for _ in $(seq 20); do
+            [ "$(curl -sS --max-time 20 "$SITE/$INDEXNOW_KEY.txt")" = "$INDEXNOW_KEY" ] && break
+            sleep 15
+          done
+          curl -sS --fail --max-time 60 "$SITE/sitemap.xml" | grep -o '<loc>[^<]*' | sed 's/<loc>//' |
+            jq -R . | jq -s --arg key "$INDEXNOW_KEY" --arg host "${SITE#https://}" \
+              '{host: $host, key: $key, urlList: .}' > "$RUNNER_TEMP/pages.json"
+          jq '.urlList | length' "$RUNNER_TEMP/pages.json"
+          curl -sS --fail-with-body --max-time 60 -H 'Content-Type: application/json; charset=utf-8' \
+            --data @"$RUNNER_TEMP/pages.json" https://api.indexnow.org/indexnow
