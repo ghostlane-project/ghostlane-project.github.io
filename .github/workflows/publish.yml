@@ -32,7 +32,7 @@ jobs:
         with:
           persist-credentials: false
 
-      # What the site is made of: the app's main branch and its releases.
+      # What the site is made of: the app's main branch, its releases and what was measured of them.
       - name: See whether anything is new
         id: look
         env:
@@ -43,7 +43,14 @@ jobs:
           main="$(awk '$2 == "refs/heads/main" { print $1 }' "$RUNNER_TEMP/refs")"
           newest="$(sed -n 's#.*refs/tags/\(v1\.0\.[0-9]*\)$#\1#p' "$RUNNER_TEMP/refs" | sort -V | tail -n 1)"
           [ -n "$main" ] && [ -n "$newest" ]
-          state="main $main, newest release $newest"
+          # The release's long measurement (docs/speed.md) comes to its page an hour or two after the release itself.
+          # Any other answer than "it is there" and "it is not" says nothing, and the word of the last time stays.
+          case "$(curl -sS -o /dev/null -w '%{http_code}' --max-time 30 "${APP%.git}/releases/download/$newest/ghostlane-speed-series.json" || true)" in
+            200 | 302) measured=' with its long measurement' ;;
+            404) measured='' ;;
+            *) measured="$(grep -o ' with its long measurement$' published.txt || true)" ;;
+          esac
+          state="main $main, newest release $newest$measured"
           if [ "$BY_HAND" != true ] && [ "$(cat published.txt)" = "$state" ]; then
             echo "Published already: $state"
             exit 0
