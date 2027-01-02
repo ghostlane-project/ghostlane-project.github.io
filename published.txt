@@ -1,1 +1,1 @@
-main 5cbaab255d22eb32b231ee2aa4c136ec5a19eacc, newest release v1.0.567 with its long measurement
+main 300841eb604ddad99085bd8ac98105d91f19b565, newest release v1.0.568 with its long measurement
